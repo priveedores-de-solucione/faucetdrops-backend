@@ -947,13 +947,12 @@ GROQ_MODELS = [
 ]
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")         # load from env
 
-REWARD_API_URL   = "https://faucetdrop-backend.onrender.com/api/quiz/dispatch-rewards"
 quiz_router = APIRouter()
 ws_router   = APIRouter()
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 DISCORD_API_URL = "https://discord.com/api/v10"
 if DISCORD_BOT_TOKEN:
-    print(f"✅ DISCORD_BOT_TOKEN loaded ({DISCORD_BOT_TOKEN[:10]}...)")
+    print("✅ DISCORD_BOT_TOKEN loaded")
 else:
     print("❌ DISCORD_BOT_TOKEN is NOT SET — Discord verification will fail!")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -970,18 +969,34 @@ oauth.register(
     client_kwargs={'scope': 'identify guilds guilds.members.read'}
 )
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
-app = FastAPI()
+import security
+from security import CURRENT_SESSION, enforce, public_profile, verify_session_token
+
+IS_PRODUCTION = os.getenv("ENVIRONMENT", "production").lower() == "production"
+# Every endpoint goes through security.enforce: writes are refused unless listed there.
+app = FastAPI(
+    dependencies=[Depends(enforce)],
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+)
+ALLOWED_ORIGINS = [
+    o.strip().rstrip("/") for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://app.faucetdrops.io,https://faucetdrops.io,https://www.faucetdrops.io,https://faucetdrops.vercel.app",
+    ).split(",") if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,   # sessions are Bearer tokens, not cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )
  
 app.add_middleware(
     SessionMiddleware, 
-    secret_key=os.getenv("SESSION_SECRET", "some-random-secret-key-change-this"),
+    secret_key=os.environ["SESSION_SECRET"],
     max_age=3600  # Session expires in 1 hour
 )
 from fastapi import Depends
@@ -1036,7 +1051,7 @@ VALID_CHAIN_IDS = [
 
 signer = Account.from_key(PRIVATE_KEY)
 # Platform owner address
-PLATFORM_OWNER = "0x9fBC2A0de6e5C5Fd96e8D11541608f5F328C0785"
+PLATFORM_OWNER = security.PLATFORM_OWNER   # from the PLATFORM_OWNER environment variable
 # --- NEW QUEST PYDANTIC MODELS ---
 class StagePassRequirements(BaseModel):
     Beginner: int = 0
@@ -2687,6 +2702,93 @@ async def verify_onchain_task(faucet_address: str, req: OnchainVerifyRequest):
         print(f"Onchain Verify Error: {e}")
         return {"verified": False, "message": "Blockchain check failed", "reason": str(e)}
 
+# ─────────────────────────────────────────────────────────────────────────────
+# SECURITY: reward guard. Every setRewardAmountsBatch call must pass through here.
+# ─────────────────────────────────────────────────────────────────────────────
+REWARD_CONTRACT_ABI = [
+    {"inputs": [], "name": "owner", "outputs": [{"type": "address"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [], "name": "token", "outputs": [{"type": "address"}], "stateMutability": "view", "type": "function"},
+]
+
+class RewardGuardError(Exception):
+    """The reward batch is not allowed. Never catch this and send anyway."""
+
+async def _contract_owner(chain_id: int, address: str, attempts: int = 1) -> str:
+    """owner() of the contract. Retries, because a new contract can take a few seconds to show."""
+    last = None
+    for i in range(attempts):
+        try:
+            w3 = await asyncio.to_thread(_get_w3, chain_id)
+            c = w3.eth.contract(address=Web3.to_checksum_address(address), abi=REWARD_CONTRACT_ABI)
+            return await asyncio.to_thread(c.functions.owner().call)
+        except Exception as e:
+            last = e
+            if i < attempts - 1:
+                await asyncio.sleep(2)
+    raise RewardGuardError(f"Could not read the owner of contract {address}: {last}")
+
+async def require_contract_owner(chain_id: int, address: str, creator: str) -> None:
+    """The creator must own the reward contract on-chain. Without this, an attacker could
+    create their own quiz that points at YOUR funded contract and win it."""
+    if is_solana_chain(chain_id):
+        return   # Solana addresses are derived from the creator, so they cannot be borrowed
+    try:
+        owner = await _contract_owner(chain_id, address, attempts=5)
+    except RewardGuardError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if owner.lower() != (creator or "").lower():
+        raise HTTPException(status_code=403, detail="You are not the owner of this reward contract")
+
+async def guard_reward_batch(chain_id: int, address: str, creator: str, users: list, amounts: list) -> list:
+    """Checks a batch right before signing. Returns the amounts to use."""
+    if os.getenv("REWARDS_PAUSED", "false").lower() == "true":
+        raise RewardGuardError("Rewards are paused (REWARDS_PAUSED=true)")
+    if not users or len(users) != len(amounts) or any(int(a) <= 0 for a in amounts):
+        raise RewardGuardError("Invalid winners or amounts")
+    if len({str(u).lower() for u in users}) != len(users):
+        raise RewardGuardError("Duplicate winner")
+    if is_solana_chain(chain_id):
+        return [int(a) for a in amounts]
+
+    owner = await _contract_owner(chain_id, address, attempts=3)
+    if owner.lower() != (creator or "").lower():
+        raise RewardGuardError(f"Contract {address} is owned by {owner}, not by the creator {creator}")
+
+    def _balance() -> int:
+        w3 = _get_w3(chain_id)
+        cs = Web3.to_checksum_address(address)
+        token = w3.eth.contract(address=cs, abi=REWARD_CONTRACT_ABI).functions.token().call()
+        if int(token, 16) == 0:
+            return w3.eth.get_balance(cs)
+        return w3.eth.contract(address=Web3.to_checksum_address(token), abi=ERC20_BALANCE_ABI) \
+            .functions.balanceOf(cs).call()
+
+    amounts = [int(a) for a in amounts]
+    balance = await asyncio.to_thread(_balance)
+    over = sum(amounts) - balance
+    if over > 0:
+        # Amounts are computed with floats, so allow for rounding dust only
+        if over > balance // 10_000:
+            raise RewardGuardError(f"Rewards ({sum(amounts)}) are more than the contract holds ({balance})")
+        amounts[amounts.index(max(amounts))] -= over
+    print(f"[REWARD GUARD] ok: {address} chain={chain_id} creator={creator} winners={len(users)} total={sum(amounts)}")
+    return amounts
+
+async def _security_faucet_admin(chain_id: int, faucet: str, user: str) -> bool:
+    return await check_user_is_authorized_for_faucet(await get_web3_instance(chain_id), faucet, user)
+
+async def _security_quiz_creator(code: str) -> Optional[str]:
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT creator_address FROM faucet_quizzes WHERE code = $1", code)
+
+security.configure(supabase, _security_faucet_admin, _security_quiz_creator)
+
+# One lock per player and quest, so parallel requests cannot award points twice
+_points_locks: Dict[str, asyncio.Lock] = {}
+def points_lock(faucet: str, wallet: str) -> asyncio.Lock:
+    return _points_locks.setdefault(f"{faucet}:{wallet}".lower(), asyncio.Lock())
+
+
 @app.post("/admin/update-quest-timings")
 async def update_quest_timings(faucet_address: str, chain_id: int, quest_end_time: int, claim_window_hours: int):
     """Force update questEndTime and claimWindowHours on-chain."""
@@ -3130,6 +3232,11 @@ def calculate_current_stage(stage_points: Dict[str, int], tasks: List[Dict]) -> 
     return active_stages[-1]
        
 async def process_auto_approval(submission_id: str, faucet_address: str, wallet_address: str):
+    async with points_lock(faucet_address, wallet_address):
+        await _process_auto_approval(submission_id, faucet_address, wallet_address)
+
+
+async def _process_auto_approval(submission_id: str, faucet_address: str, wallet_address: str):
     try:
         faucet_checksum = smart_checksum(faucet_address)
         wallet_checksum = smart_checksum(wallet_address)
@@ -3143,6 +3250,12 @@ async def process_auto_approval(submission_id: str, faucet_address: str, wallet_
 
         submission = sub_res.data[0]
         task_id = submission['task_id']
+
+        # Points always go to the wallet and quest stored on the submission
+        if (submission["wallet_address"].lower() != wallet_checksum.lower()
+                or submission["faucet_address"].lower() != faucet_checksum.lower()):
+            print(f"[SECURITY] submission {submission_id} does not match {wallet_checksum}/{faucet_checksum}")
+            return
 
         supabase.table("submissions").update({
             "status": "approved",
@@ -3190,6 +3303,7 @@ async def process_auto_approval(submission_id: str, faucet_address: str, wallet_
             return
 
         current_completed_tasks = curr_prog.get('completed_tasks') or []
+        already_rewarded = task_id in current_completed_tasks
         if task_id not in current_completed_tasks:
             current_completed_tasks.append(task_id)
             new_total = (curr_prog.get('total_points') or 0) + points_to_add
@@ -3215,7 +3329,8 @@ async def process_auto_approval(submission_id: str, faucet_address: str, wallet_
             .eq("quest_address", faucet_checksum)\
             .eq("wallet_address", wallet_checksum)\
             .execute()
-        if part_res.data:
+        # Leaderboard points decide who gets paid, so each task counts once
+        if part_res.data and not already_rewarded:
             current_lb_points = part_res.data[0].get('points', 0)
             supabase.table("quest_participants").update({
                 "points": current_lb_points + points_to_add,
@@ -4598,7 +4713,7 @@ async def get_user_profile(identifier: str):
             except Exception as sync_err:
                 print(f"⚠️ linked_socials sync warning for {wallet_lower}: {sync_err}")
 
-        return {"success": True, "profile": profile}
+        return {"success": True, "profile": public_profile(profile)}
 
     except HTTPException:
         raise
@@ -4623,7 +4738,7 @@ async def get_profile_by_username(username: str):
             
         return {
             "success": True, 
-            "profile": response.data[0]
+            "profile": public_profile(response.data[0])
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -5110,8 +5225,14 @@ async def upload_image(file: UploadFile = File(...)):
     """
     try:
         # 1. Read file content
-        file_content = await file.read()
-        file_ext = file.filename.split(".")[-1]
+        ALLOWED_IMAGE_TYPES = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png",
+                               "image/gif": "gif", "image/webp": "webp"}
+        if file.content_type not in ALLOWED_IMAGE_TYPES:
+            raise HTTPException(status_code=400, detail="Only JPG, PNG, GIF or WebP images are allowed")
+        file_content = await file.read(5 * 1024 * 1024 + 1)
+        if len(file_content) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="File too large. Maximum size is 5MB")
+        file_ext = ALLOWED_IMAGE_TYPES[file.content_type]
         
         # 2. Generate unique filename (using uuid)
         import uuid
@@ -5140,6 +5261,8 @@ async def upload_image(file: UploadFile = File(...)):
              # Some versions return specific objects, ensure we get the string
              final_url = str(final_url)
         return {"success": True, "url": final_url}
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Upload Error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Image upload failed: {str(e)}")
@@ -5173,6 +5296,13 @@ async def create_user_profile_endpoint(profile: UserProfile):
             raise HTTPException(status_code=400, detail="Invalid wallet address")
        
         profile.walletAddress = smart_checksum(profile.walletAddress)
+        # Progress is decided by the server, never by the browser
+        profile.completedTasks = []
+        profile.droplistStatus = "pending"
+        existing = supabase.table("droplist_users").select("*").eq(
+            "wallet_address", profile.walletAddress).execute()
+        if existing.data:
+            return {"success": True, "message": "User profile already exists", "data": existing.data[0]}
        
         result = await store_user_profile(profile)
        
@@ -5385,6 +5515,8 @@ async def save_quest(request: Quest):
             raise HTTPException(status_code=400, detail="Invalid address format for creator or faucet.")
         
         faucet_address_cs = smart_checksum(request.faucetAddress)
+        # chain_id is not sent here, so reward payout stays off until /api/quests/finalize
+        # has checked who owns the contract.
         
         quest_data = request.dict()
         
@@ -6234,6 +6366,8 @@ async def delete_quest_draft(draftId: str):
     Deletes a quest draft and its associated tasks from the database.
     """
     try:
+        if not draftId.startswith(("draft-", "demo-")):
+            raise HTTPException(status_code=400, detail="Only drafts can be deleted here")
         print(f"🗑️ Deleting draft: {draftId}")
         
         # 1. Delete from Quests table
@@ -6251,6 +6385,8 @@ async def delete_quest_draft(draftId: str):
         
         return {"success": True, "message": "Draft deleted successfully"}
         
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error deleting draft: {str(e)}")
         # Log stack trace for deeper debugging if needed
@@ -6381,6 +6517,8 @@ async def finalize_quest(finalize: QuestFinalize,background_tasks: BackgroundTas
         if Web3.is_address(final_creator):
             final_creator = smart_checksum(final_creator)
         await _require_email(final_creator)
+        if not is_demo:
+            await require_contract_owner(finalize.chainId, real_address_cs, final_creator)
         # Helper: Safe Dict Converter
         def to_dict(obj):
             if hasattr(obj, 'model_dump'): return obj.model_dump()
@@ -6464,6 +6602,8 @@ async def finalize_quest(finalize: QuestFinalize,background_tasks: BackgroundTas
             "slug": final_quest_data["slug"]
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error finalizing quest: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -6566,6 +6706,7 @@ async def go_live_demo_quest(quest_id: str, req: QuestGoLiveRequest):
             has_code = True
         if not has_code:
             raise HTTPException(status_code=400, detail="No contract found at that address on the quest's network")
+        await require_contract_owner(quest.get("chain_id"), new_address, quest.get("creator_address"))
 
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -6646,6 +6787,9 @@ def generate_unique_referral_id():
 
 @app.get("/api/profile/{wallet_address}")
 async def get_user_profile_data(wallet_address: str):
+    # This value goes into a filter string, so only plain address characters are allowed
+    if not re.fullmatch(r"[A-Za-z0-9]{20,70}", wallet_address):
+        raise HTTPException(status_code=400, detail="Invalid address")
     try:
         search_val = wallet_address if is_solana_address(wallet_address) else wallet_address.lower()
         
@@ -6660,7 +6804,7 @@ async def get_user_profile_data(wallet_address: str):
             .execute()
         
         if response.data:
-            return {"success": True, "profile": response.data[0]}
+            return {"success": True, "profile": public_profile(response.data[0])}
         return {"success": True, "profile": None, "message": "New User"}
     except Exception as e:
         raise HTTPException(status_code=500, detail="Database error")
@@ -7190,6 +7334,16 @@ async def claim_no_code(request: ClaimNoCodeRequest):
             w3 = await get_web3_instance(request.chainId)
             
             faucet_contract = w3.eth.contract(address=faucet_address, abi=FAUCET_ABI)
+
+            # A drop-code faucet must go through /claim, which checks the code
+            try:
+                faucet_type = str(faucet_contract.functions.faucetType().call()).lower()
+            except Exception:
+                row = supabase.table("userfaucets").select("faucet_type").eq(
+                    "faucet_address", faucet_address.lower()).execute()
+                faucet_type = str((row.data[0].get("faucet_type") if row.data else "") or "").lower()
+            if "dropcode" in re.sub(r"[^a-z]", "", faucet_type):
+                raise HTTPException(status_code=403, detail="This faucet needs a drop code")
             
             # EVM-specific pause check
             is_paused = await check_pause_status(w3, faucet_address)
@@ -7885,6 +8039,17 @@ async def submit_task(
                 target_task = {"id": "sys_referral", "action": "refer", "title": "Referral"}
             else:
                 raise HTTPException(status_code=404, detail="Task configuration not found")
+        # The task decides if it needs proof, not the browser. Sending "none" used to
+        # approve any task instantly.
+        if submissionType == "none" and str(target_task.get("verificationType") or "") != "none":
+            raise HTTPException(status_code=400, detail="This task needs verification")
+        done = (
+            supabase.table("submissions").select("submission_id")
+            .eq("faucet_address", faucet_checksum).eq("wallet_address", wallet_checksum)
+            .eq("task_id", taskId).eq("status", "approved").execute()
+        )
+        if done.data and taskId != "sys_share_x":
+            raise HTTPException(status_code=409, detail="You have already completed this task")
         # 2. CLEAN UP SUBMITTED DATA (The user's Link/TxHash)
         clean_submitted_data = submittedData if submittedData not in ["undefined", "null", "None"] else ""
         
@@ -8140,6 +8305,15 @@ async def _resolve_chat_id(chat_identifier: str) -> str | None:
 # ── helpers ──────────────────────────────────────────────────
 
 # Add this helper function somewhere in main.py
+async def _task_of_submission(submission_id: str) -> Optional[dict]:
+    """The quest task (as saved by the creator) that a submission is for."""
+    res = supabase.table("submissions").select("faucet_address, task_id") \
+        .eq("submission_id", submission_id).execute()
+    if not res.data:
+        return None
+    _, tasks = await get_quest_context(res.data[0]["faucet_address"])
+    return next((t for t in tasks or [] if t.get("id") == res.data[0]["task_id"]), None)
+
 async def is_quest_admin_or_creator(faucet_address: str, caller_address: str) -> bool:
     """Returns True if caller is the quest creator, an added admin, or platform owner."""
     faucet_cs = smart_checksum(faucet_address)
@@ -8321,6 +8495,16 @@ async def verify_telegram_message_count(
  
         raw_chat = str(req.chat_id).strip()
         chat_id = extract_telegram_chat_id(raw_chat) or raw_chat
+        # The quest task decides the group and the number of messages, not the browser
+        task = await _task_of_submission(submission_id) or {}
+        task_chat = extract_telegram_chat_id(str(task.get("url") or ""))
+        if task_chat:
+            chat_id = task_chat
+        for f in ("requiredCount", "minMessages", "messageCount", "minTxCount", "minAmount"):
+            try:
+                req.required_count = max(req.required_count, int(float(task.get(f) or 0)))
+            except (TypeError, ValueError):
+                pass
  
         if req.required_count < 1:
             await delete_submission(submission_id)
@@ -8570,6 +8754,8 @@ async def update_submission(
 ):
     try:
         faucet_checksum = smart_checksum(faucet_address)
+        if update.status not in ("approved", "rejected"):
+            raise HTTPException(status_code=400, detail="Status must be 'approved' or 'rejected'")
         
         is_authorized = await is_quest_admin_or_creator(faucet_checksum, adminAddress)
         if not is_authorized:
@@ -8581,7 +8767,10 @@ async def update_submission(
         if update.notes:
             update_payload["notes"] = f"Admin Note: {update.notes}"
 
-        sub_update = supabase.table("submissions").update(update_payload).eq("submission_id", submission_id).execute()
+        # Only this quest's submissions, and only once
+        sub_update = supabase.table("submissions").update(update_payload)\
+            .eq("submission_id", submission_id).eq("faucet_address", faucet_checksum)\
+            .in_("status", ["pending", "auto_verifying"]).execute()
         
         if not sub_update.data:
             raise HTTPException(status_code=404, detail="Submission not found")
@@ -9161,6 +9350,9 @@ async def internal_quest_processor():
                                 
                     # 5. Execute Smart Contract Transaction with Backend Signer
                     if len(winners) > 0:
+                        amounts_int = await guard_reward_batch(
+                            chain_id, faucet_checksum, quest.get("creator_address", ""), winners, amounts_int
+                        )
                         print(f"🚀 Pushing {len(winners)} winners to blockchain for {faucet_address}...")
                         tx = build_transaction_with_standard_gas(
                             w3,
@@ -9170,7 +9362,9 @@ async def internal_quest_processor():
                         signed_tx = w3.eth.account.sign_transaction(tx, signer.key)
                         tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
                         
-                        await wait_for_transaction_receipt(w3, tx_hash.hex())
+                        receipt = await wait_for_transaction_receipt(w3, tx_hash.hex())
+                        if receipt.get("status", 0) != 1:
+                            raise RuntimeError(f"setRewardAmountsBatch reverted: {tx_hash.hex()}")
                         print(f"✅ Success! Winners logged on chain. Tx: {tx_hash.hex()}")
                     else:
                         print(f"⚠️ No eligible winners found for {faucet_address}. Marking as distributed anyway to close loop.")
@@ -9406,7 +9600,7 @@ async def internal_quiz_reward_processor():
                             await broadcast(code, {
                                 "type":    "rewards_dispatched",
                                 "winners": [w.dict() for w in winners],
-                                "message": "Winners whitelisted! Claim window is now open.",
+                                "message": "Winners submitted! The quiz creator must approve them before claims open.",
                             })
                     else:
                         print(f"[QuizProcessor] {code} ❌ On-chain dispatch failed: {result}")
@@ -9865,6 +10059,9 @@ async def verify_x_share(
         wallet = smart_checksum(request.walletAddress)
         proof_url = request.proofUrl.strip().lower()
         required_tag = request.requiredTag.strip()
+        if len(required_tag) < 3:   # an empty tag matched every post
+            await delete_submission(submission_id)
+            return {"verified": False, "message": "Required tag is missing."}
 
         profile_res = supabase.table("user_profiles") \
             .select("twitter_handle") \
@@ -10318,7 +10515,6 @@ async def debug_discord_invite(invite: str):
 async def debug_env():
     return {
         "DISCORD_BOT_TOKEN_set": bool(DISCORD_BOT_TOKEN),
-        "DISCORD_BOT_TOKEN_preview": DISCORD_BOT_TOKEN[:12] + "..." if DISCORD_BOT_TOKEN else None,
         "TELEGRAM_BOT_TOKEN_set": bool(TELEGRAM_BOT_TOKEN),
     }
 # ---- CORE: Check Membership and Roles ----
@@ -11210,7 +11406,9 @@ async def verify_telegram_task(
             }
  
         telegram_user_id = profile_res.data[0]["telegram_user_id"]
-        chat_id = extract_telegram_chat_id(request.taskUrl)
+        # Use the link saved on the quest task, not the one sent by the browser
+        task = await _task_of_submission(submission_id)
+        chat_id = extract_telegram_chat_id(str((task or {}).get("url") or ""))
  
         if not chat_id:
             await delete_submission(submission_id)
@@ -12006,9 +12204,10 @@ async def mark_funded(
     code = code.upper()
 
     # 1. Fetch quiz row
-    row = await db.fetchrow("SELECT id, chain_id, faucet_address FROM faucet_quizzes WHERE code=$1", code)
+    row = await db.fetchrow("SELECT id, chain_id, faucet_address, creator_address FROM faucet_quizzes WHERE code=$1", code)
     if not row:
         raise HTTPException(status_code=404, detail=f"Quiz '{code}' not found")
+    await require_contract_owner(row["chain_id"], body.contractAddress, row["creator_address"])
 
     quiz_id = row["id"]
 
@@ -12052,11 +12251,11 @@ async def mark_funded(
     logger.info(f"[{code}] Marked funded. contract={body.contractAddress} tx={body.txHash}")
     return {"success": True}
 
-@router.post("/api/quiz/{code}/finalize-rewards", summary="Set reward amounts + open claim window at game end")
+# NOT an HTTP endpoint on purpose: only the game engine may call this.
 async def finalize_rewards(
     code: str,
     body: FinalizeRewardsRequest,
-    db: asyncpg.Pool = Depends(get_db),
+    db: asyncpg.Pool,
 ):
     """
     Called once by your game engine on game_over.
@@ -12080,6 +12279,14 @@ async def finalize_rewards(
     # Format data for both EVM and Solana
     addresses = [smart_checksum(w.address) for w in body.winners]
     amounts   = [int(w.amount) for w in body.winners]
+
+    # Creator comes from the database; the guard compares it with the contract owner
+    creator = await db.fetchval("SELECT creator_address FROM faucet_quizzes WHERE code=$1", code)
+    try:
+        amounts = await guard_reward_batch(chain_id, contract_address, creator, addresses, amounts)
+    except RewardGuardError as e:
+        logger.error(f"[{code}] REWARD GUARD refused: {e}")
+        raise HTTPException(status_code=403, detail=str(e))
 
     # --- 🔀 THE ROUTER ---
     try:
@@ -12781,7 +12988,7 @@ async def process_quiz_rewards(code: str, final_leaderboard: List[dict]):
             await broadcast(code, {
                 "type":    "rewards_dispatched",
                 "winners": [w.dict() for w in winners],
-                "message": "Winners whitelisted! Claim window is now open.",
+                "message": "Winners submitted! The quiz creator must approve them before claims open.",
             })
 
     except Exception as e:
@@ -12955,6 +13162,8 @@ async def get_user_quizzes(wallet_address: str):
 # ──────────────────────────────────────────────────────────────
 @quiz_router.post("/create")
 async def create_quiz(body: CreateQuizRequest):
+    if body.faucetAddress:
+        await require_contract_owner(body.chainId, body.faucetAddress, body.creatorAddress)
     code = make_code()
     quiz = {
         "code": code,
@@ -13046,6 +13255,8 @@ async def create_quiz(body: CreateQuizRequest):
 
 @quiz_router.post("/generate-ai")
 async def generate_quiz_ai(body: GenerateQuizRequest):
+    if body.faucetAddress:
+        await require_contract_owner(body.chainId, body.faucetAddress, body.creatorAddress)
     data = await generate_quiz_data(body)
     title = body.title or data.get("title", f"{body.topic} Quiz")
     questions = data.get("questions", [])
@@ -13392,103 +13603,11 @@ async def check_subscription_status(wallet_address: str):
         raise HTTPException(status_code=500, detail=str(e))
     
     
-# ──────────────────────────────────────────────────────────────
-#  REST: Reward dispatch endpoint (called by process_quiz_rewards)
-#  You can also call this from an external service / admin panel.
-# ──────────────────────────────────────────────────────────────
-@quiz_router.post("/dispatch-rewards")
-async def dispatch_rewards(payload: dict):
-    quiz_code        = payload.get("quizCode", "")
-    contract_address = payload.get("contractAddress", "")
-    chain_id         = int(payload.get("chainId", 0))
-    token_address    = payload.get("tokenAddress", "")
-    token_decimals   = int(payload.get("tokenDecimals", 18))
-    token_symbol     = payload.get("tokenSymbol", "")
-    winners          = payload.get("winners", [])
-    
-    if not winners:
-        return {"success": False, "message": "No winners provided"}
+# REMOVED: POST /api/quiz/dispatch-rewards
+# It had no login and signed setRewardAmountsBatch for any contract, wallet and amount
+# with the backend key. This is how the contract was drained. Winners now come only from
+# finalize_rewards(), which is not reachable over HTTP. Do not add it back.
 
-    # 🔀 THE ROUTER: Universal Address Validation
-    try:
-        contract_cs = smart_checksum(contract_address)
-        
-        winner_addresses = []
-        winner_amounts = []
-        
-        for w in winners:
-            raw_addr = w.get("walletAddress", "")
-            amount_human = float(w.get("amount", 0))
-            if not raw_addr: continue
-            
-            winner_addresses.append(smart_checksum(raw_addr))
-            winner_amounts.append(int(amount_human * (10 ** token_decimals)))
-            
-        if not winner_addresses:
-            return {"success": False, "message": "No valid winners after filtering"}
-            
-    except ValueError as e:
-        return {"success": False, "message": f"Invalid address error: {e}"}
-
-    try:
-        # ==========================================
-        # 🪐 SOLANA EXECUTION
-        # ==========================================
-        if chain_id == SOLANA_CHAIN_ID:
-            tx_hash_str = await dispatch_solana_batch_rewards(
-                contract_address, winner_addresses, winner_amounts
-            )
-            
-        # ==========================================
-        # 🌐 EVM EXECUTION
-        # ==========================================
-        else:
-            print(f"[Quiz {quiz_code}] 🌐 Routing to EVM Dispatcher...")
-            w3 = await get_web3_instance(chain_id)
-            contract = w3.eth.contract(address=contract_cs, abi=QUEST_ABI)
-            
-            balance_ok, balance_err = check_sufficient_balance(w3, signer.address)
-            if not balance_ok:
-                return {"success": False, "message": f"Backend wallet low on gas: {balance_err}"}
-                
-            tx = build_transaction_with_standard_gas(
-                w3,
-                contract.functions.setRewardAmountsBatch(winner_addresses, winner_amounts),
-                signer.address
-            )
-            signed = w3.eth.account.sign_transaction(tx, signer.key)
-            tx_hash_bytes = w3.eth.send_raw_transaction(signed.raw_transaction)
-            
-            await wait_for_transaction_receipt(w3, tx_hash_bytes.hex())
-            tx_hash_str = tx_hash_bytes.hex()
-            
-        # --- DATABASE UPDATES (UNIVERSAL) ---
-        print(f"[Quiz {quiz_code}] ✅ Dispatch confirmed. Tx: {tx_hash_str}")
-        
-        quiz_db_id = quizzes.get(quiz_code, {}).get("db_id")
-        if quiz_db_id:
-            await db_create_payouts(
-                quiz_db_id, winners, token_symbol, token_address, chain_id
-            )
-            for addr in winner_addresses:
-                await db_update_payout_status(
-                    quiz_db_id, normalize_db_address(addr), "sent", tx_hash=tx_hash_str
-                )
-                
-        return {
-            "success": True,
-            "txHash": tx_hash_str,
-            "quizCode": quiz_code,
-            "contractAddress": contract_address,
-            "chainId": chain_id,
-            "winnersWhitelisted": len(winner_addresses)
-        }
-        
-    except Exception as e:
-        print(f"[Quiz {quiz_code}] ❌ dispatch_rewards error: {e}")
-        traceback.print_exc()
-        return {"success": False, "message": str(e)}
-    
 @quiz_router.get("/{code}/payouts")
 async def get_quiz_payouts(code: str, db: asyncpg.Pool = Depends(get_db)):
     code = code.upper()
@@ -14170,7 +14289,7 @@ async def quiz_websocket(ws: WebSocket, code: str):
 
     await ws.accept()
     connections.setdefault(code, []).append(ws)
-    wallet = None
+    wallet = None        # set only after the session token was checked
 
     try:
         async for raw in ws.iter_text():
@@ -14191,7 +14310,15 @@ async def quiz_websocket(ws: WebSocket, code: str):
 
             # ── Identify / resync ──
             if msg_type == "identify":
-                wallet = msg.get("walletAddress", "")
+                try:
+                    session_wallet = verify_session_token(str(msg.get("token") or ""))
+                    claimed = str(msg.get("walletAddress") or session_wallet)
+                    if not security.owns(session_wallet, claimed):
+                        raise HTTPException(403, "Wallet does not match the session")
+                except HTTPException as auth_err:
+                    await _safe_send(ws, json.dumps({"type": "auth_error", "message": auth_err.detail}))
+                    continue
+                wallet = claimed
                 is_creator = wallet.lower() == creator_addr
                 player_sockets.setdefault(code, {})[wallet] = ws
                 if not is_creator:
@@ -14217,7 +14344,10 @@ async def quiz_websocket(ws: WebSocket, code: str):
                 await broadcast_players(code)
 
             elif msg_type == "join":
-                join_wallet = msg.get("walletAddress", "")
+                if not wallet:
+                    await _safe_send(ws, json.dumps({"type": "auth_error", "message": "Please log in"}))
+                    continue
+                join_wallet = wallet
                 if join_wallet.lower() != creator_addr:
                     await _ensure_player(code, join_wallet, msg.get("username"), msg.get("avatarUrl"))
                     await broadcast_players(code)
@@ -14232,16 +14362,17 @@ async def quiz_websocket(ws: WebSocket, code: str):
                 is_first_answer_ever = not any(key in state["answers"].get(qi, {}) for qi in state["answers"])
                 state["answers"].setdefault(q_idx, {})[key] = {
                     "answerId": msg["answerId"],
-                    "timeTaken": msg.get("timeTaken", 0),
+                    # Measured here. The browser could send 0 to always get full speed points.
+                    "timeTaken": max(0.0, (utc_now_ms() - state.get("question_started_at", utc_now_ms())) / 1000),
                 }
                 await _safe_send(ws, json.dumps({"type": "answer_ack", "answerId": msg["answerId"]}))
                 if is_first_answer_ever:
                     asyncio.create_task(process_onchain_quiz_submit(
-                        code, key, q_idx, msg["answerId"], msg.get("timeTaken", 0)
+                        code, key, q_idx, msg["answerId"], state["answers"][q_idx][key]["timeTaken"]
                     ))
 
             elif msg_type == "set_ready":
-                ready_wallet = msg.get("walletAddress") or wallet or ""
+                ready_wallet = wallet or ""
                 key = await _ensure_player(code, ready_wallet, msg.get("username"), msg.get("avatarUrl"))
                 if not key:
                     await _safe_send(ws, json.dumps({"type": "error", "message": "Join the quiz before readying up."}))
@@ -14300,7 +14431,7 @@ async def quiz_websocket(ws: WebSocket, code: str):
                 await broadcast(code, chat_msg)
 
             elif msg_type == "kick_player":
-                sender = msg.get("walletAddress", "").lower()
+                sender = (wallet or "").lower()   # the checked wallet, not one from the message
                 if sender != creator_addr:
                     await _safe_send(ws, json.dumps({"type": "error", "message": "Only the host can kick players"}))
                     continue
@@ -14324,7 +14455,7 @@ async def quiz_websocket(ws: WebSocket, code: str):
                     await broadcast_players(code)
 
             elif msg_type == "start_quiz":
-                sender = msg.get("walletAddress", "").lower()
+                sender = (wallet or "").lower()   # the checked wallet, not one from the message
                 if not quiz or sender != creator_addr:
                     await _safe_send(ws, json.dumps({"type": "error", "message": "Only the creator can start the quiz"}))
                     continue
@@ -14466,6 +14597,24 @@ async def check_faucet_name(name: str, chainId: int, conn=Depends(get_db)):
     }
     
     
+def _redeemed_events(w3, receipt, chain_id: int, event_abi: list) -> list:
+    """PointsRedeemed events from OUR Drop Points contract only. The old code trusted any
+    contract, so a fake one could "redeem" merch for free."""
+    ours = CONTRACT_ADDRESSES.get(chain_id)
+    if not ours:
+        raise HTTPException(status_code=400, detail="Drop Points is not available on this chain")
+    event = w3.eth.contract(address=Web3.to_checksum_address(ours), abi=event_abi).events.PointsRedeemed()
+    found = []
+    for log in receipt["logs"]:
+        if str(log["address"]).lower() != ours.lower():
+            continue
+        try:
+            found.append(event.process_log(log))
+        except Exception:
+            continue   # another event of our contract
+    return found
+
+
 # ─── MERCH ORDER ENDPOINTS ────────────────────────────────────────────────────
 
 @app.post("/api/droplist/verify-merch-order", tags=["Droplist Store"])
@@ -14518,8 +14667,7 @@ async def verify_merch_order(req: MerchOrderRequest):
                 "type": "event"
             }]
 
-            contract = w3.eth.contract(address=receipt["to"], abi=event_abi)
-            logs = contract.events.PointsRedeemed().process_receipt(receipt)
+            logs = _redeemed_events(w3, receipt, req.chainId, event_abi)
 
             if not logs:
                 raise HTTPException(
@@ -14819,6 +14967,13 @@ async def get_order_by_id(order_id: str):
         if isinstance(addr, str):
             addr = json.loads(addr)
 
+        # Name, email and home address are only for the buyer and the admin
+        viewer = CURRENT_SESSION.get()
+        row = dict(row)
+        if not viewer or not (security.owns(viewer, row["wallet_address"]) or security.is_platform_owner(viewer)):
+            row.update(full_name=None, email=None, wallet_address=None)
+            addr = None
+
         return {
             "success": True,
             "order": {
@@ -15082,7 +15237,13 @@ async def droplist_verify_claim(req: DroplistVerifyTxRequest):
             TRANSFER_TOPIC = Web3.keccak(text="Transfer(address,address,uint256)").hex()
  
             points_earned_wei = None
+            drop_contract = (CONTRACT_ADDRESSES.get(req.chainId) or "").lower()
+            if not drop_contract:
+                raise HTTPException(status_code=400, detail="Drop Points is not available on this chain")
             for log in receipt.get("logs", []):
+                # Only mints of our own token count, not mints of any token
+                if str(log.get("address", "")).lower() != drop_contract:
+                    continue
                 topics = log.get("topics", [])
                 if len(topics) != 3:
                     continue
@@ -15250,8 +15411,7 @@ async def droplist_verify_redemption(req: DroplistVerifyTxRequest):
                 "name": "PointsRedeemed", "type": "event"
             }]
             
-            contract = w3.eth.contract(address=receipt['to'], abi=event_abi)
-            logs = contract.events.PointsRedeemed().process_receipt(receipt)
+            logs = _redeemed_events(w3, receipt, req.chainId, event_abi)
             
             if not logs:
                 raise HTTPException(status_code=400, detail="No valid redemption event found.")
